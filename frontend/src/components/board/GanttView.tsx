@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react"
+import { useMemo, useRef, useState } from "react"
+import type { PointerEvent as ReactPointerEvent } from "react"
 import { useTranslation } from "react-i18next"
 import {
   addDays,
@@ -15,6 +16,7 @@ import {
   startOfWeek,
 } from "date-fns"
 import { CalendarRange, GitBranch, ZoomIn } from "lucide-react"
+import { toast } from "sonner"
 import { EmptyState } from "@/components/EmptyState"
 import { StatusChip } from "@/components/StatusChip"
 import { Button } from "@/components/ui/button"
@@ -121,34 +123,59 @@ function buildUnits(rangeStart: Date, rangeEnd: Date, zoom: Zoom, locale: Locale
   return units
 }
 
+type DragMode = "move" | "start" | "end"
+
+interface DragSession {
+  itemId: string
+  mode: DragMode
+  originX: number
+  start: Date
+  end: Date
+}
+
+interface DragPreview {
+  itemId: string
+  start: Date
+  end: Date
+}
+
 export function GanttView({
   board,
   groups,
   items,
   onOpenItem,
+  onUpdateItem,
+  readOnly,
 }: {
   board: Board
   groups: Group[]
   items: Item[]
   onOpenItem: (id: string) => void
+  onUpdateItem: (patch: { id: string; values?: Record<string, unknown> }) => void
+  readOnly?: boolean
 }) {
   const { t } = useTranslation()
   const locale = getDateLocale()
   const [zoom, setZoom] = useState<Zoom>("week")
   const { start: startCol, end: endCol } = useMemo(() => findDateColumns(board), [board])
   const dayWidth = zoomMeta[zoom].dayWidth
+  const dragSession = useRef<DragSession | null>(null)
+  const dragPreviewRef = useRef<DragPreview | null>(null)
+  const suppressClick = useRef(false)
+  const [dragPreview, setDragPreview] = useState<DragPreview | null>(null)
 
   const ranges = useMemo(() => {
     const map = new Map<string, DateRange>()
     if (!startCol && !endCol) return map
     for (const item of items) {
-      const projectedStart = item.schedule ? toDate(item.schedule.start) : null
-      const projectedEnd = item.schedule ? toDate(item.schedule.end) : null
+      const autoSchedule = item.schedule?.auto === true
+      const projectedStart = autoSchedule ? toDate(item.schedule?.start) : null
+      const projectedEnd = autoSchedule ? toDate(item.schedule?.end) : null
       if (projectedStart && projectedEnd) {
         if (projectedStart > projectedEnd) {
-          map.set(item.id, { start: projectedEnd, end: projectedStart, auto: item.schedule?.auto })
+          map.set(item.id, { start: projectedEnd, end: projectedStart, auto: true })
         } else {
-          map.set(item.id, { start: projectedStart, end: projectedEnd, auto: item.schedule?.auto })
+          map.set(item.id, { start: projectedStart, end: projectedEnd, auto: true })
         }
         continue
       }
@@ -233,8 +260,12 @@ export function GanttView({
   }
 
   function barStyle(item: Item) {
-    const range = ranges.get(item.id)
-    if (!range) return null
+    const stored = ranges.get(item.id)
+    if (!stored) return null
+    const range =
+      dragPreview && dragPreview.itemId === item.id
+        ? { start: dragPreview.start, end: dragPreview.end, auto: false }
+        : stored
     const leftDays = differenceInCalendarDays(range.start, bounds!.start)
     const lengthDays = Math.max(1, differenceInCalendarDays(range.end, range.start) + 1)
     const status = itemStatus(board.columns, item.values)
@@ -254,6 +285,92 @@ export function GanttView({
   for (const item of items) {
     const style = barStyle(item)
     if (style) barById.set(item.id, style)
+  }
+
+  function shiftedRange(start: Date, end: Date, mode: DragMode, deltaDays: number) {
+    if (mode === "move") return { start: addDays(start, deltaDays), end: addDays(end, deltaDays) }
+    if (mode === "start") {
+      const nextStart = addDays(start, deltaDays)
+      return { start: nextStart > end ? end : nextStart, end }
+    }
+    const nextEnd = addDays(end, deltaDays)
+    return { start, end: nextEnd < start ? start : nextEnd }
+  }
+
+  function beginDrag(event: ReactPointerEvent<HTMLElement>, item: Item, style: BarStyle, mode: DragMode) {
+    if (readOnly || style.range.auto) return
+    event.stopPropagation()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    dragSession.current = {
+      itemId: item.id,
+      mode,
+      originX: event.clientX,
+      start: style.range.start,
+      end: style.range.end,
+    }
+    const preview = { itemId: item.id, start: style.range.start, end: style.range.end }
+    dragPreviewRef.current = preview
+    setDragPreview(preview)
+  }
+
+  function moveDrag(event: ReactPointerEvent<HTMLElement>) {
+    const session = dragSession.current
+    if (!session) return
+    const delta = Math.round((event.clientX - session.originX) / dayWidth)
+    if (delta !== 0) suppressClick.current = true
+    const preview = { itemId: session.itemId, ...shiftedRange(session.start, session.end, session.mode, delta) }
+    dragPreviewRef.current = preview
+    setDragPreview(preview)
+  }
+
+  function finishDrag(event: ReactPointerEvent<HTMLElement>) {
+    const session = dragSession.current
+    if (!session) return
+    dragSession.current = null
+    const preview = dragPreviewRef.current
+    dragPreviewRef.current = null
+    setDragPreview(null)
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
+    if (!preview) return
+    if (
+      preview.start.getTime() === session.start.getTime() &&
+      preview.end.getTime() === session.end.getTime()
+    ) {
+      return
+    }
+    const values: Record<string, unknown> = {}
+    const previous: Record<string, unknown> = {}
+    if (startCol) {
+      values[startCol.id] = format(preview.start, "yyyy-MM-dd")
+      previous[startCol.id] = format(session.start, "yyyy-MM-dd")
+    }
+    if (endCol) {
+      values[endCol.id] = format(preview.end, "yyyy-MM-dd")
+      previous[endCol.id] = format(session.end, "yyyy-MM-dd")
+    }
+    if (Object.keys(values).length > 0) {
+      onUpdateItem({ id: session.itemId, values })
+      toast.success(t("Dates updated"), {
+        action: {
+          label: t("Undo"),
+          onClick: () => onUpdateItem({ id: session.itemId, values: previous }),
+        },
+      })
+    }
+    if (suppressClick.current) {
+      window.setTimeout(() => {
+        suppressClick.current = false
+      }, 0)
+    }
+  }
+
+  function cancelDrag() {
+    dragSession.current = null
+    dragPreviewRef.current = null
+    suppressClick.current = false
+    setDragPreview(null)
   }
 
   const rowTops = new Map<string, number>()
@@ -387,14 +504,42 @@ export function GanttView({
                         )}
                         {style ? (
                           <button
-                            onClick={() => onOpenItem(item.id)}
+                            onClick={(e) => {
+                              if (suppressClick.current) {
+                                suppressClick.current = false
+                                e.preventDefault()
+                                e.stopPropagation()
+                                return
+                              }
+                              onOpenItem(item.id)
+                            }}
+                            onPointerDown={(e) => beginDrag(e, item, style, "move")}
+                            onPointerMove={moveDrag}
+                            onPointerUp={finishDrag}
+                            onPointerCancel={cancelDrag}
                             className={cn(
-                              "absolute top-1/2 z-[2] flex h-[22px] -translate-y-1/2 items-center overflow-hidden rounded-[4px] px-2 text-left text-[10px] font-semibold shadow-sm transition hover:brightness-105 hover:shadow-md",
+                              "group/bar absolute top-1/2 z-[2] flex h-[22px] -translate-y-1/2 touch-none items-center overflow-hidden rounded-[4px] px-2 text-left text-[10px] font-semibold shadow-sm transition hover:brightness-105 hover:shadow-md",
                               tone === "danger" && "ring-1 ring-destructive/60",
+                              !readOnly && !style.range.auto && "cursor-grab active:cursor-grabbing",
+                              dragPreview?.itemId === item.id && "transition-none",
                             )}
                             style={{ left: style.left, width: style.width, backgroundColor: style.backgroundColor, color: style.color }}
-                            title={`${item.name} · ${format(style.range.start, "MMM d", { locale })} → ${format(style.range.end, "MMM d, yyyy", { locale })}${style.range.auto ? ` · ${t("Auto from dependencies")}` : ""}`}
+                            title={`${item.name} · ${format(style.range.start, "MMM d", { locale })} → ${format(style.range.end, "MMM d, yyyy", { locale })}${style.range.auto ? ` · ${t("Auto from dependencies")}` : readOnly ? "" : ` · ${t("Drag to move · drag edges to resize")}`}`}
                           >
+                            {!readOnly && !style.range.auto && startCol && (
+                              <span
+                                onPointerDown={(e) => beginDrag(e, item, style, "start")}
+                                onClick={(e) => e.stopPropagation()}
+                                className="absolute inset-y-0 left-0 z-10 w-1.5 cursor-ew-resize rounded-l-[4px] bg-black/20 opacity-0 transition group-hover/bar:opacity-100"
+                              />
+                            )}
+                            {!readOnly && !style.range.auto && endCol && (
+                              <span
+                                onPointerDown={(e) => beginDrag(e, item, style, "end")}
+                                onClick={(e) => e.stopPropagation()}
+                                className="absolute inset-y-0 right-0 z-10 w-1.5 cursor-ew-resize rounded-r-[4px] bg-black/20 opacity-0 transition group-hover/bar:opacity-100"
+                              />
+                            )}
                             {style.range.auto && <GitBranch className="mr-1 h-2.5 w-2.5 shrink-0 opacity-80" />}
                             <span className="truncate">{style.status ? t(style.status.name) : format(style.range.end, "MMM d", { locale })}</span>
                           </button>
@@ -449,7 +594,9 @@ export function GanttView({
           </div>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-3 text-[10px] text-muted-foreground">
-          <span>{t("Bar color follows item status · click a bar to open the item")}</span>
+          <span>
+            {t("Bar color follows item status · click a bar to open the item")} · {t("Drag to move · drag edges to resize")}
+          </span>
           <span className="flex items-center gap-3">
             {dependencyEdges.length > 0 && (
               <span className="flex items-center gap-1.5">

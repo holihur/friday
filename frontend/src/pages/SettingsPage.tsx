@@ -32,6 +32,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Switch } from "@/components/ui/switch"
 import { api, ApiError } from "@/lib/api"
 import { useAuth } from "@/lib/auth"
 import { AVATAR_COLORS } from "@/lib/colors"
@@ -97,6 +98,26 @@ function ProfileTab() {
   const [color, setColor] = useState(user?.avatarColor ?? AVATAR_COLORS[0])
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
+  const [prefs, setPrefs] = useState({
+    assignments: user?.notificationPrefs?.assignments ?? true,
+    mentions: user?.notificationPrefs?.mentions ?? true,
+    due: user?.notificationPrefs?.due ?? true,
+  })
+  const [savingPrefs, setSavingPrefs] = useState(false)
+
+  async function savePreferences() {
+    setSavingPrefs(true)
+    try {
+      const res = await api.patch<{ user: User }>("/me", { notificationPrefs: prefs })
+      setUser(res.user)
+      void queryClient.invalidateQueries({ queryKey: ["me"] })
+      toast.success(t("Notification preferences saved"))
+    } catch (err) {
+      toast.error(err instanceof ApiError ? t(err.message) : t("Could not save preferences"))
+    } finally {
+      setSavingPrefs(false)
+    }
+  }
 
   async function save() {
     if (!name.trim()) {
@@ -168,6 +189,33 @@ function ProfileTab() {
                 {t("Save changes")}
               </Button>
             </div>
+          </div>
+        </div>
+      </SettingsCard>
+
+      <SettingsCard title={t("Notifications")} description={t("Choose which events create an in-app notification.")} icon={ShieldCheck}>
+        <div className="space-y-3">
+          {[
+            { key: "assignments" as const, label: t("Assignments"), description: t("When someone assigns an item to you.") },
+            { key: "mentions" as const, label: t("@Mentions"), description: t("When someone mentions you in a comment.") },
+            { key: "due" as const, label: t("Due reminders"), description: t("When an item you own is due today, tomorrow or overdue.") },
+          ].map((item) => (
+            <div key={item.key} className="flex items-start justify-between gap-4 rounded-lg border border-border px-3 py-2.5">
+              <div>
+                <p className="text-xs font-semibold">{item.label}</p>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">{item.description}</p>
+              </div>
+              <Switch
+                checked={prefs[item.key]}
+                onCheckedChange={(checked) => setPrefs((current) => ({ ...current, [item.key]: checked }))}
+              />
+            </div>
+          ))}
+          <div>
+            <Button onClick={() => void savePreferences()} disabled={savingPrefs} variant="outline">
+              {savingPrefs && <Loader2 className="animate-spin" />}
+              {t("Save preferences")}
+            </Button>
           </div>
         </div>
       </SettingsCard>

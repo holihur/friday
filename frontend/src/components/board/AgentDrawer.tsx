@@ -41,6 +41,7 @@ export function AgentDrawer({
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const [messages, setMessages] = useState<ChatEntry[]>([])
+  const [conversationId, setConversationId] = useState<string | null>(null)
   const [input, setInput] = useState("")
   const [sending, setSending] = useState(false)
   const [resolved, setResolved] = useState<Record<string, "approved" | "rejected">>({})
@@ -56,6 +57,7 @@ export function AgentDrawer({
   useEffect(() => {
     if (open) {
       setMessages([])
+      setConversationId(null)
       setResolved({})
       setInput("")
     }
@@ -83,7 +85,9 @@ export function AgentDrawer({
         boardId: board.id,
         message: value,
         history,
+        conversationId: conversationId ?? undefined,
       })
+      if (res.conversationId) setConversationId(res.conversationId)
       setMessages((prev) => [
         ...prev,
         {

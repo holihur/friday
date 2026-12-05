@@ -8,7 +8,9 @@ import { AuthProvider } from "@/lib/auth"
 import { initTheme } from "@/lib/theme"
 import "@/i18n"
 import "@/index.css"
+import { initCatch } from "./lib/catch"
 
+initCatch()
 initTheme()
 
 const queryClient = new QueryClient({

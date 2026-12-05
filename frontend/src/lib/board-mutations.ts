@@ -23,6 +23,7 @@ export function useBoardMutations(boardId: string) {
   const patchBoardCache = (updater: (old: BoardPayload) => BoardPayload) => {
     queryClient.setQueryData<BoardPayload>(boardKey, (old) => (old ? updater(old) : old))
   }
+  const boardVersion = () => queryClient.getQueryData<BoardPayload>(boardKey)?.board.version ?? 0
 
   const invalidateBoard = () => queryClient.invalidateQueries({ queryKey: boardKey })
   const invalidateLists = () => {
@@ -81,7 +82,12 @@ export function useBoardMutations(boardId: string) {
       patchBoardCache((old) => ({ ...old, items: old.items.filter((item) => item.id !== id) }))
       void invalidateBoard()
       invalidateLists()
-      toast.success(i18n.t("Item deleted"))
+      toast.success(i18n.t("Item deleted"), {
+        action: {
+          label: i18n.t("Undo"),
+          onClick: () => void restoreTrash.mutateAsync({ itemIds: [id] }),
+        },
+      })
     },
     onError: (err) => toast.error(errorMessage(err, "Could not delete item")),
   })
@@ -118,25 +124,46 @@ export function useBoardMutations(boardId: string) {
 
   const createColumn = useMutation({
     mutationFn: (input: { title: string; type: string }) =>
-      api.post<{ board: Board; column: Column }>(`/boards/${boardId}/columns`, input),
+      api.post<{ board: Board; column: Column }>(`/boards/${boardId}/columns`, { ...input, version: boardVersion() }),
     onSuccess: ({ board }) => {
       patchBoardCache((old) => ({ ...old, board }))
       invalidateLists()
     },
-    onError: (err) => toast.error(errorMessage(err, "Could not add column")),
+    onError: (err) => {
+      void invalidateBoard()
+      toast.error(errorMessage(err, "Could not add column"))
+    },
   })
 
   const updateColumn = useMutation({
-    mutationFn: ({ columnId, ...patch }: { columnId: string; title?: string; width?: number }) =>
-      api.patch<{ board: Board }>(`/boards/${boardId}/columns/${columnId}`, patch),
+    mutationFn: ({ columnId, ...patch }: { columnId: string; title?: string; width?: number; position?: number }) =>
+      api.patch<{ board: Board }>(`/boards/${boardId}/columns/${columnId}`, { ...patch, version: boardVersion() }),
+    onMutate: async ({ columnId, position }) => {
+      if (position === undefined) return
+      await queryClient.cancelQueries({ queryKey: boardKey })
+      const previous = queryClient.getQueryData<BoardPayload>(boardKey)
+      patchBoardCache((old) => {
+        const columns = [...old.board.columns]
+        const from = columns.findIndex((column) => column.id === columnId)
+        if (from < 0) return old
+        const [column] = columns.splice(from, 1)
+        columns.splice(Math.max(0, Math.min(position, columns.length)), 0, column)
+        return { ...old, board: { ...old.board, columns } }
+      })
+      return { previous }
+    },
+    onError: (err, _patch, context) => {
+      if (context?.previous) queryClient.setQueryData(boardKey, context.previous)
+      void invalidateBoard()
+      toast.error(errorMessage(err, "Could not update column"))
+    },
     onSuccess: ({ board }) => {
       patchBoardCache((old) => ({ ...old, board }))
     },
-    onError: (err) => toast.error(errorMessage(err, "Could not update column")),
   })
 
   const deleteColumn = useMutation({
-    mutationFn: (columnId: string) => api.delete<{ board: Board }>(`/boards/${boardId}/columns/${columnId}`),
+    mutationFn: (columnId: string) => api.delete<{ board: Board }>(`/boards/${boardId}/columns/${columnId}?version=${boardVersion()}`),
     onSuccess: ({ board }) => {
       patchBoardCache((old) => ({
         ...old,
@@ -150,7 +177,10 @@ export function useBoardMutations(boardId: string) {
         }),
       }))
     },
-    onError: (err) => toast.error(errorMessage(err, "Could not delete column")),
+    onError: (err) => {
+      void invalidateBoard()
+      toast.error(errorMessage(err, "Could not delete column"))
+    },
   })
 
   const updateBoard = useMutation({
@@ -172,6 +202,27 @@ export function useBoardMutations(boardId: string) {
       toast.success(i18n.t("Board deleted"))
     },
     onError: (err) => toast.error(errorMessage(err, "Could not delete board")),
+  })
+
+  const bulkItems = useMutation({
+    mutationFn: (payload: { itemIds: string[]; action: "delete" | "move" | "set"; groupId?: string; values?: Record<string, unknown> }) =>
+      api.post<{ action: string; deletedIds?: string[]; updated?: number }>(`/boards/${boardId}/items/bulk`, payload),
+    onSuccess: () => {
+      void invalidateBoard()
+      invalidateLists()
+    },
+    onError: (err) => toast.error(errorMessage(err, "Could not update items")),
+  })
+
+  const restoreTrash = useMutation({
+    mutationFn: (payload: { itemIds?: string[]; groupIds?: string[]; columnIds?: string[]; version?: number }) =>
+      api.post<{ restoredItems: number; restoredGroups: number; restoredColumns: number }>(`/boards/${boardId}/trash/restore`, payload),
+    onSuccess: () => {
+      void invalidateBoard()
+      invalidateLists()
+      toast.success(i18n.t("Items restored"))
+    },
+    onError: (err) => toast.error(errorMessage(err, "Could not restore items")),
   })
 
   const createComment = useMutation({
@@ -205,6 +256,8 @@ export function useBoardMutations(boardId: string) {
     deleteColumn,
     updateBoard,
     deleteBoard,
+    bulkItems,
+    restoreTrash,
     createComment,
     deleteComment,
   }

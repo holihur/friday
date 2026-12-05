@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -208,7 +209,13 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+		catchOrigin := strings.TrimRight(strings.TrimSpace(os.Getenv("CATCH_URL")), "/")
+		scriptSrc, connectSrc := "'self'", "'self'"
+		if catchOrigin != "" {
+			scriptSrc += " " + catchOrigin
+			connectSrc += " " + catchOrigin
+		}
+		h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src "+scriptSrc+"; connect-src "+connectSrc+"; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		if s.cfg.CookieSecure || strings.HasPrefix(s.cfg.AppURL, "https://") {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}

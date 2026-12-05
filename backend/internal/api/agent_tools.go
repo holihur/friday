@@ -122,13 +122,13 @@ func (s *Server) agentReadTool(ctx context.Context, user *models.User, workspace
 			return nil, err
 		}
 		groups := []models.Group{}
-		cur, err := s.db.Database.Collection("groups").Find(ctx, bson.M{"boardId": board.ID}, options.Find().SetSort(bson.D{{Key: "position", Value: 1}}))
+		cur, err := s.db.Database.Collection("groups").Find(ctx, bson.M{"boardId": board.ID, "deletedAt": nil}, options.Find().SetSort(bson.D{{Key: "position", Value: 1}}))
 		if err != nil {
 			return nil, err
 		}
 		_ = cur.All(ctx, &groups)
 		items := []models.Item{}
-		cur, err = s.db.Database.Collection("items").Find(ctx, bson.M{"boardId": board.ID}, options.Find().SetSort(bson.D{{Key: "position", Value: 1}}).SetLimit(80))
+		cur, err = s.db.Database.Collection("items").Find(ctx, bson.M{"boardId": board.ID, "deletedAt": nil}, options.Find().SetSort(bson.D{{Key: "position", Value: 1}}).SetLimit(80))
 		if err != nil {
 			return nil, err
 		}
@@ -337,7 +337,7 @@ func (s *Server) proposeAgentTool(ctx context.Context, user *models.User, worksp
 			return nil, fmt.Errorf("itemId is invalid")
 		}
 		var item models.Item
-		if err := s.db.Database.Collection("items").FindOne(ctx, bson.M{"_id": itemID}).Decode(&item); err != nil {
+		if err := s.db.Database.Collection("items").FindOne(ctx, bson.M{"_id": itemID, "deletedAt": nil}).Decode(&item); err != nil {
 			return nil, fmt.Errorf("item not found")
 		}
 		if item.BoardID != board.ID {
@@ -390,13 +390,13 @@ func (s *Server) resolveGroup(ctx context.Context, board *models.Board, groupID,
 			return nil, fmt.Errorf("groupId is invalid")
 		}
 		var g models.Group
-		if err := s.db.Database.Collection("groups").FindOne(ctx, bson.M{"_id": id, "boardId": board.ID}).Decode(&g); err != nil {
+		if err := s.db.Database.Collection("groups").FindOne(ctx, bson.M{"_id": id, "boardId": board.ID, "deletedAt": nil}).Decode(&g); err != nil {
 			return nil, fmt.Errorf("group not found")
 		}
 		return &g, nil
 	}
 	groups := []models.Group{}
-	cur, err := s.db.Database.Collection("groups").Find(ctx, bson.M{"boardId": board.ID}, options.Find().SetSort(bson.D{{Key: "position", Value: 1}}))
+	cur, err := s.db.Database.Collection("groups").Find(ctx, bson.M{"boardId": board.ID, "deletedAt": nil}, options.Find().SetSort(bson.D{{Key: "position", Value: 1}}))
 	if err != nil {
 		return nil, err
 	}

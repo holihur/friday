@@ -25,10 +25,11 @@ type Server struct {
 	cfg     *config.Config
 	mail    mail.Sender
 	limiter *rateLimiter
+	events  *eventBroker
 }
 
 func NewServer(db *database.DB, cfg *config.Config) *Server {
-	return &Server{auth: auth.New(db, cfg), db: db, cfg: cfg, mail: mail.New(cfg), limiter: newRateLimiter()}
+	return &Server{auth: auth.New(db, cfg), db: db, cfg: cfg, mail: mail.New(cfg), limiter: newRateLimiter(), events: newEventBroker()}
 }
 
 func (s *Server) Router() http.Handler {
@@ -65,6 +66,8 @@ func (s *Server) Router() http.Handler {
 			r.Post("/me/totp/enable", s.sessionOnly(s.enableTOTP))
 			r.Post("/me/totp/disable", s.sessionOnly(s.disableTOTP))
 			r.Post("/agent/chat", s.sessionOnly(s.agentChat))
+			r.Get("/boards/{boardID}/agent-conversations", s.scope("boards:read", s.listBoardAgentConversations))
+			r.Get("/agent/conversations/{conversationID}", s.getAgentConversation)
 			r.Post("/agent/actions/{actionID}/approve", s.sessionOnly(s.approveAgentAction))
 			r.Post("/agent/actions/{actionID}/reject", s.sessionOnly(s.rejectAgentAction))
 
@@ -93,7 +96,11 @@ func (s *Server) Router() http.Handler {
 			r.Get("/workspaces/{workspaceID}/invitations", s.sessionOnly(s.listInvitations))
 			r.Post("/workspaces/{workspaceID}/invitations", s.sessionOnly(s.createInvitation))
 			r.Delete("/workspaces/{workspaceID}/invitations/{invitationID}", s.sessionOnly(s.revokeInvitation))
+			r.Get("/workspaces/{workspaceID}/trash", s.sessionOnly(s.listWorkspaceTrash))
+			r.Post("/workspaces/{workspaceID}/trash/restore", s.sessionOnly(s.restoreWorkspaceTrash))
 
+			r.Get("/notifications", s.listNotifications)
+			r.Post("/notifications/read", s.markNotificationsRead)
 			r.Get("/users", s.scope("users:read", s.listUsers))
 			r.Get("/dashboard", s.scope("boards:read", s.dashboard))
 			r.Get("/my-items", s.scope("items:read", s.myItems))
@@ -102,6 +109,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/boards", s.scope("boards:read", s.listBoards))
 			r.Post("/boards", s.scope("boards:write", s.createBoard))
 			r.Get("/boards/{boardID}", s.scope("boards:read", s.getBoard))
+			r.Get("/boards/{boardID}/events", s.scope("boards:read", s.boardEvents))
 			r.Get("/boards/{boardID}/members", s.scope("boards:read", s.listBoardMembers))
 			r.Patch("/boards/{boardID}/members/{userID}", s.scope("boards:write", s.updateBoardMember))
 			r.Delete("/boards/{boardID}/members/{userID}", s.scope("boards:write", s.deleteBoardMember))
@@ -114,6 +122,9 @@ func (s *Server) Router() http.Handler {
 			r.Get("/boards/{boardID}/activity", s.scope("boards:read", s.boardActivity))
 			r.Get("/boards/{boardID}/items", s.scope("items:read", s.listItems))
 			r.Post("/boards/{boardID}/items", s.scope("items:write", s.createItem))
+			r.Post("/boards/{boardID}/items/bulk", s.scope("items:write", s.bulkItems))
+			r.Get("/boards/{boardID}/trash", s.scope("boards:read", s.listTrash))
+			r.Post("/boards/{boardID}/trash/restore", s.scope("items:write", s.restoreTrash))
 
 			r.Patch("/groups/{groupID}", s.scope("boards:write", s.updateGroup))
 			r.Delete("/groups/{groupID}", s.scope("boards:write", s.deleteGroup))

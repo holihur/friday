@@ -1,6 +1,6 @@
-import { useState, type DragEvent } from "react"
+import { useEffect, useState, type DragEvent } from "react"
 import { useTranslation } from "react-i18next"
-import { CircleDashed, GripVertical, Plus } from "lucide-react"
+import { CircleDashed, GripVertical, Pencil, Plus } from "lucide-react"
 import { AvatarStack } from "@/components/UserAvatar"
 import { StatusChip } from "@/components/StatusChip"
 import { EmptyState } from "@/components/EmptyState"
@@ -16,6 +16,7 @@ function KanbanCard({
   board,
   users,
   onOpen,
+  onRename,
   readOnly,
 }: {
   item: Item
@@ -23,10 +24,31 @@ function KanbanCard({
   board: Board
   users: User[]
   onOpen: (id: string) => void
+  onRename: (name: string) => void
   readOnly?: boolean
 }) {
   const { t } = useTranslation()
   const [dragging, setDragging] = useState(false)
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState(item.name)
+
+  useEffect(() => {
+    if (!editing) setDraft(item.name)
+  }, [item.name, editing])
+
+  function startEditing() {
+    if (readOnly) return
+    setDraft(item.name)
+    setEditing(true)
+  }
+
+  function commit() {
+    const next = draft.trim()
+    setEditing(false)
+    if (next && next !== item.name) onRename(next)
+    else setDraft(item.name)
+  }
+
   const priority = itemPriority(board.columns, item.values)
   const due = itemDue(board.columns, item.values)
   const people = assignees(board.columns, item.values, users)
@@ -34,9 +56,9 @@ function KanbanCard({
 
   return (
     <div
-      draggable={!readOnly}
+      draggable={!readOnly && !editing}
       onDragStart={(e) => {
-        if (readOnly) return
+        if (readOnly || editing) return
         e.dataTransfer.setData("text/friday-item", item.id)
         e.dataTransfer.effectAllowed = "move"
         setDragging(true)
@@ -50,8 +72,43 @@ function KanbanCard({
       style={{ borderLeft: `3px solid ${group?.color ?? board.color}` }}
     >
       <div className="flex items-start gap-1.5">
-        <p className="min-w-0 flex-1 text-[13px] font-semibold leading-snug">{item.name}</p>
-        {!readOnly && <GripVertical className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground/30 opacity-0 transition group-hover/card:opacity-100" />}
+        {editing ? (
+          <input
+            autoFocus
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onFocus={(e) => e.currentTarget.select()}
+            onBlur={commit}
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") commit()
+              if (e.key === "Escape") {
+                setDraft(item.name)
+                setEditing(false)
+              }
+            }}
+            className="min-w-0 flex-1 rounded-sm border border-primary/50 bg-background px-1.5 py-0.5 text-[13px] font-semibold outline-none ring-2 ring-primary/10"
+          />
+        ) : (
+          <>
+            <p className="min-w-0 flex-1 text-[13px] font-semibold leading-snug">{item.name}</p>
+            {!readOnly && (
+              <>
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    startEditing()
+                  }}
+                  className="mt-0.5 shrink-0 rounded-sm p-0.5 text-muted-foreground/50 opacity-0 transition hover:bg-accent hover:text-foreground group-hover/card:opacity-100 focus-visible:opacity-100"
+                  title={t("Rename item")}
+                >
+                  <Pencil className="h-3 w-3" />
+                </button>
+                <GripVertical className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground/30 opacity-0 transition group-hover/card:opacity-100" />
+              </>
+            )}
+          </>
+        )}
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-1.5">
         {priority && <StatusChip label={priority} compact />}
@@ -189,6 +246,7 @@ export function KanbanView({
                       board={board}
                       users={users}
                       onOpen={onOpenItem}
+                      onRename={(name) => onUpdateItem({ id: item.id, name })}
                       readOnly={readOnly}
                     />
                   ))

@@ -47,6 +47,7 @@ func (d *DB) ensureIndexes(ctx context.Context) error {
 	agentActions := d.Database.Collection("agent_actions")
 	_, err = agentActions.Indexes().CreateMany(ctx, []mongo.IndexModel{
 		{Keys: bson.D{{Key: "userId", Value: 1}, {Key: "createdAt", Value: -1}}},
+		{Keys: bson.D{{Key: "boardId", Value: 1}, {Key: "createdAt", Value: -1}}},
 		{Keys: bson.D{{Key: "status", Value: 1}}},
 	})
 	if err != nil {
@@ -144,7 +145,34 @@ func (d *DB) ensureIndexes(ctx context.Context) error {
 	items := d.Database.Collection("items")
 	_, err = items.Indexes().CreateMany(ctx, []mongo.IndexModel{
 		{Keys: bson.D{{Key: "boardId", Value: 1}, {Key: "groupId", Value: 1}, {Key: "position", Value: 1}}},
+		{Keys: bson.D{{Key: "boardId", Value: 1}, {Key: "deletedAt", Value: 1}, {Key: "position", Value: 1}}},
+		{Keys: bson.D{{Key: "boardId", Value: 1}, {Key: "assignees", Value: 1}, {Key: "updatedAt", Value: -1}}},
 		{Keys: bson.D{{Key: "name", Value: "text"}}},
+	})
+	if err != nil {
+		return err
+	}
+
+	agentConversations := d.Database.Collection("agent_conversations")
+	_, err = agentConversations.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "boardId", Value: 1}, {Key: "updatedAt", Value: -1}}},
+		{Keys: bson.D{{Key: "userId", Value: 1}, {Key: "updatedAt", Value: -1}}},
+	})
+	if err != nil {
+		return err
+	}
+
+	agentMessages := d.Database.Collection("agent_messages")
+	_, err = agentMessages.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{Key: "conversationId", Value: 1}, {Key: "createdAt", Value: 1}}})
+	if err != nil {
+		return err
+	}
+
+	notifications := d.Database.Collection("notifications")
+	_, err = notifications.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "userId", Value: 1}, {Key: "createdAt", Value: -1}}},
+		{Keys: bson.D{{Key: "userId", Value: 1}, {Key: "read", Value: 1}}},
+		{Keys: bson.D{{Key: "userId", Value: 1}, {Key: "itemId", Value: 1}, {Key: "type", Value: 1}, {Key: "body", Value: 1}}},
 	})
 	if err != nil {
 		return err

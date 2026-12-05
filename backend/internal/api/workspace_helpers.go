@@ -295,7 +295,7 @@ func (s *Server) accessibleBoards(ctx context.Context, userID primitive.ObjectID
 		or = append(or, bson.M{"workspaceId": bson.M{"$in": allIDs}, "ownerId": userID})
 		or = append(or, bson.M{"workspaceId": bson.M{"$in": allIDs}, "members.userId": userID})
 	}
-	filter := bson.M{"$or": or}
+	filter := bson.M{"$or": or, "deletedAt": nil}
 	if workspaceFilter != nil {
 		filter["workspaceId"] = *workspaceFilter
 	}

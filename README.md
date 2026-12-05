@@ -14,13 +14,18 @@
 - **多视图**：Main table、Kanban（按状态分列，支持跨列拖拽）、**Gantt 甘特图**（日/周/月缩放、今日线）、Activity 时间线。
 - **列类型**：Status、Priority、Text、People、Date、Numbers、Checkbox、Dependency；支持新增、重命名、删除列。
 - **Gantt**：根据 Start date / Due date（或 Target date）自动绘制时间条，按状态着色，支持 Day / Week / Month 缩放；Dependency 列支持「全部完成」/「任一完成」的前置任务依赖与箭头连线。
-- **协作**：评论、活动流、Dashboard、全局搜索、My work。
+- **协作**：评论、活动流、Dashboard、全局搜索、My work、实时看板同步（SSE）。
+- **通知中心**：分配、@提及、到期/逾期提醒，未读数、轮询刷新、通知偏好与到期邮件 digest。
+- **批量与回收站**：表格多选批量改状态/移动/删除；条目、分组、列、看板删除后均可恢复，支持撤销。
+- **大看板优化**：按分组分页加载（每 groups 首屏 100 条 + Load more），甘特/看板视图按需加载全量。
+- **并发安全**：条目按字段 `$set` 更新；Board 列/成员写操作带版本号，冲突返回 409。
+- **工程质量**：路由级拆包、Vitest、ESLint、Playwright 冒烟测试，CI 全量执行。
 - **多租户 Workspace**：工作区切换、成员管理、邀请链接、Owner/Admin/Member/Guest 角色。
 - **Board 级共享**：Workspace / Private 可见性，显式成员与 Viewer/Commenter/Editor/Admin 角色。
 - **账户安全**：忘记密码、SMTP 邮件、登录限流、安全响应头、登录设备管理、TOTP 恢复码。
 - **国际化**：English + 简体中文，语言选择持久化，日期格式随语言切换。
 - **BYOK（用户级）**：每个用户配置自己的 OpenAI-compatible Key，AES-256-GCM 加密存储。
-- **Friday AI Agent**：Board 内对话，读取/搜索看板，创建/更新条目以“待审批变更”形式返回，用户确认后才执行。
+- **Friday AI Agent**：Board 内对话，读取/搜索看板，创建/更新条目以“待审批变更”形式返回，用户确认后才执行；对话与工具调用持久化到 MongoDB，Board Admin 可审计。
 - **部署**：单个 Go 二进制 / Dockerfile / docker-compose / GitHub Actions。
 - **认证**
   - 邮箱 + 密码（bcrypt）

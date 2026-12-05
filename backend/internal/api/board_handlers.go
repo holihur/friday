@@ -3,11 +3,14 @@ package api
 import (
 	"errors"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"friday/backend/internal/models"
@@ -38,7 +41,7 @@ func (s *Server) listBoards(w http.ResponseWriter, r *http.Request) {
 	for _, b := range boards {
 		ids = append(ids, b.ID)
 	}
-	itemCur, err := s.db.Database.Collection("items").Find(ctx, bson.M{"boardId": bson.M{"$in": ids}}, options.Find().SetProjection(bson.M{"boardId": 1, "values": 1}))
+	itemCur, err := s.db.Database.Collection("items").Find(ctx, bson.M{"boardId": bson.M{"$in": ids}, "deletedAt": nil}, options.Find().SetProjection(bson.M{"boardId": 1, "values": 1}))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not load board stats")
 		return
@@ -77,14 +80,54 @@ func (s *Server) getBoard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	groups := []models.Group{}
-	cur, err := s.db.Database.Collection("groups").Find(ctx, bson.M{"boardId": boardID}, options.Find().SetSort(bson.D{{Key: "position", Value: 1}}))
+	cur, err := s.db.Database.Collection("groups").Find(ctx, bson.M{"boardId": boardID, "deletedAt": nil}, options.Find().SetSort(bson.D{{Key: "position", Value: 1}}))
 	if err == nil {
 		_ = cur.All(ctx, &groups)
 	}
 	items := []models.Item{}
-	cur, err = s.db.Database.Collection("items").Find(ctx, bson.M{"boardId": boardID}, options.Find().SetSort(bson.D{{Key: "position", Value: 1}}))
-	if err == nil {
-		_ = cur.All(ctx, &items)
+	groupCounts := map[string]int{}
+	perGroup := 0
+	if raw := r.URL.Query().Get("perGroup"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil {
+			perGroup = parsed
+		}
+	}
+	if perGroup > 500 {
+		perGroup = 500
+	}
+	if perGroup > 0 {
+		countCur, countErr := s.db.Database.Collection("items").Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.M{"boardId": boardID, "deletedAt": nil}}},
+			{{Key: "$group", Value: bson.M{"_id": "$groupId", "count": bson.M{"$sum": 1}}}},
+		})
+		if countErr == nil {
+			type groupCount struct {
+				ID    primitive.ObjectID `bson:"_id"`
+				Count int                `bson:"count"`
+			}
+			counts := []groupCount{}
+			_ = countCur.All(ctx, &counts)
+			for _, count := range counts {
+				groupCounts[count.ID.Hex()] = count.Count
+			}
+		}
+		itemCur, itemErr := s.db.Database.Collection("items").Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.M{"boardId": boardID, "deletedAt": nil}}},
+			{{Key: "$sort", Value: bson.M{"position": 1}}},
+			{{Key: "$group", Value: bson.M{"_id": "$groupId", "items": bson.M{"$push": "$$ROOT"}}}},
+			{{Key: "$project", Value: bson.M{"items": bson.M{"$slice": []any{"$items", perGroup}}}}},
+			{{Key: "$unwind", Value: "$items"}},
+			{{Key: "$replaceRoot", Value: bson.M{"newRoot": "$items"}}},
+			{{Key: "$sort", Value: bson.M{"position": 1}}},
+		})
+		if itemErr == nil {
+			_ = itemCur.All(ctx, &items)
+		}
+	} else {
+		cur, err = s.db.Database.Collection("items").Find(ctx, bson.M{"boardId": boardID, "deletedAt": nil}, options.Find().SetSort(bson.D{{Key: "position", Value: 1}}))
+		if err == nil {
+			_ = cur.All(ctx, &items)
+		}
 	}
 	activity := []models.Activity{}
 	cur, err = s.db.Database.Collection("activities").Find(ctx, bson.M{"boardId": boardID}, options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}}).SetLimit(60))
@@ -93,10 +136,11 @@ func (s *Server) getBoard(w http.ResponseWriter, r *http.Request) {
 	}
 	s.applySchedule(board, items)
 	writeJSON(w, http.StatusOK, models.BoardPayload{
-		Board:    *board,
-		Groups:   groups,
-		Items:    items,
-		Activity: activity,
+		Board:       *board,
+		Groups:      groups,
+		Items:       items,
+		GroupCounts: groupCounts,
+		Activity:    activity,
 		Permissions: &models.BoardPermissions{
 			Role:       access.BoardRole,
 			CanComment: access.CanComment,
@@ -240,20 +284,18 @@ func (s *Server) deleteBoard(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "only board admins can delete a board")
 		return
 	}
-	ctx := r.Context()
-	res, err := s.db.Database.Collection("boards").DeleteOne(ctx, bson.M{"_id": board.ID})
+	now := time.Now()
+	res, err := s.db.Database.Collection("boards").UpdateOne(r.Context(), bson.M{"_id": board.ID, "deletedAt": nil},
+		bson.M{"$set": bson.M{"deletedAt": now, "updatedAt": now}, "$inc": bson.M{"version": 1}},
+	)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not delete board")
 		return
 	}
-	if res.DeletedCount == 0 {
+	if res.MatchedCount == 0 {
 		writeError(w, http.StatusNotFound, "board not found")
 		return
 	}
-	_, _ = s.db.Database.Collection("groups").DeleteMany(ctx, bson.M{"boardId": board.ID})
-	_, _ = s.db.Database.Collection("items").DeleteMany(ctx, bson.M{"boardId": board.ID})
-	_, _ = s.db.Database.Collection("comments").DeleteMany(ctx, bson.M{"boardId": board.ID})
-	_, _ = s.db.Database.Collection("activities").DeleteMany(ctx, bson.M{"boardId": board.ID})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -265,8 +307,9 @@ func (s *Server) createColumn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Title string `json:"title"`
-		Type  string `json:"type"`
+		Title   string `json:"title"`
+		Type    string `json:"type"`
+		Version *int   `json:"version"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -285,6 +328,10 @@ func (s *Server) createColumn(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if req.Version != nil && *req.Version != board.Version {
+		writeError(w, http.StatusConflict, "board was changed by someone else, reload and try again")
+		return
+	}
 	col := models.Column{
 		ID:     shortID("col_"),
 		Title:  req.Title,
@@ -293,10 +340,20 @@ func (s *Server) createColumn(w http.ResponseWriter, r *http.Request) {
 		Labels: defaultLabelsFor(req.Type),
 	}
 	board.Columns = append(board.Columns, col)
-	if _, err := s.db.Database.Collection("boards").UpdateOne(r.Context(), bson.M{"_id": boardID}, bson.M{"$set": bson.M{"columns": board.Columns, "updatedAt": time.Now()}}); err != nil {
+	res, err := s.db.Database.Collection("boards").UpdateOne(r.Context(),
+		bson.M{"_id": boardID, "version": board.Version},
+		bson.M{"$set": bson.M{"columns": board.Columns, "updatedAt": time.Now()}, "$inc": bson.M{"version": 1}},
+	)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not add column")
 		return
 	}
+	if res.MatchedCount == 0 {
+		writeError(w, http.StatusConflict, "board was changed by someone else, reload and try again")
+		return
+	}
+	board.Version++
+	s.publishBoardEvent(r, boardID, "column.created", "")
 	writeJSON(w, http.StatusCreated, map[string]any{"board": board, "column": col})
 }
 
@@ -307,9 +364,11 @@ func (s *Server) updateColumn(w http.ResponseWriter, r *http.Request) {
 	}
 	columnID := r.PathValue("columnID")
 	var req struct {
-		Title  *string        `json:"title"`
-		Width  *int           `json:"width"`
-		Labels []models.Label `json:"labels"`
+		Title    *string        `json:"title"`
+		Width    *int           `json:"width"`
+		Position *int           `json:"position"`
+		Labels   []models.Label `json:"labels"`
+		Version  *int           `json:"version"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -318,12 +377,18 @@ func (s *Server) updateColumn(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if req.Version != nil && *req.Version != board.Version {
+		writeError(w, http.StatusConflict, "board was changed by someone else, reload and try again")
+		return
+	}
 	found := false
+	target := -1
 	for i := range board.Columns {
 		if board.Columns[i].ID != columnID {
 			continue
 		}
 		found = true
+		target = i
 		if req.Title != nil {
 			if t := cleanName(*req.Title); t != "" {
 				board.Columns[i].Title = t
@@ -346,10 +411,35 @@ func (s *Server) updateColumn(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "column not found")
 		return
 	}
-	if _, err := s.db.Database.Collection("boards").UpdateOne(r.Context(), bson.M{"_id": boardID}, bson.M{"$set": bson.M{"columns": board.Columns, "updatedAt": time.Now()}}); err != nil {
+	if req.Position != nil {
+		position := *req.Position
+		if position < 0 {
+			position = 0
+		}
+		if position > len(board.Columns)-1 {
+			position = len(board.Columns) - 1
+		}
+		column := board.Columns[target]
+		board.Columns = slices.Delete(board.Columns, target, target+1)
+		board.Columns = slices.Insert(board.Columns, position, column)
+	}
+	res, err := s.db.Database.Collection("boards").UpdateOne(r.Context(),
+		bson.M{"_id": boardID, "version": board.Version},
+		bson.M{"$set": bson.M{"columns": board.Columns, "updatedAt": time.Now()}, "$inc": bson.M{"version": 1}},
+	)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not update column")
 		return
 	}
+	if res.MatchedCount == 0 {
+		writeError(w, http.StatusConflict, "board was changed by someone else, reload and try again")
+		return
+	}
+	board.Version++
+	if req.Labels != nil {
+		s.recomputeBoardItemFlags(r.Context(), board)
+	}
+	s.publishBoardEvent(r, boardID, "column.updated", "")
 	writeJSON(w, http.StatusOK, map[string]any{"board": board})
 }
 
@@ -363,11 +453,19 @@ func (s *Server) deleteColumn(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if raw := r.URL.Query().Get("version"); raw != "" {
+		if version, err := strconv.Atoi(raw); err == nil && version != board.Version {
+			writeError(w, http.StatusConflict, "board was changed by someone else, reload and try again")
+			return
+		}
+	}
 	found := false
 	cols := make([]models.Column, 0, len(board.Columns))
+	deleted := append([]models.Column{}, board.DeletedColumns...)
 	for _, c := range board.Columns {
 		if c.ID == columnID {
 			found = true
+			deleted = append(deleted, c)
 			continue
 		}
 		cols = append(cols, c)
@@ -376,12 +474,23 @@ func (s *Server) deleteColumn(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "column not found")
 		return
 	}
-	if _, err := s.db.Database.Collection("boards").UpdateOne(r.Context(), bson.M{"_id": boardID}, bson.M{"$set": bson.M{"columns": cols, "updatedAt": time.Now()}}); err != nil {
+	res, err := s.db.Database.Collection("boards").UpdateOne(r.Context(),
+		bson.M{"_id": boardID, "version": board.Version},
+		bson.M{"$set": bson.M{"columns": cols, "deletedColumns": deleted, "updatedAt": time.Now()}, "$inc": bson.M{"version": 1}},
+	)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not delete column")
 		return
 	}
-	_, _ = s.db.Database.Collection("items").UpdateMany(r.Context(), bson.M{"boardId": boardID}, bson.M{"$unset": bson.M{"values." + columnID: ""}})
+	if res.MatchedCount == 0 {
+		writeError(w, http.StatusConflict, "board was changed by someone else, reload and try again")
+		return
+	}
 	board.Columns = cols
+	board.DeletedColumns = deleted
+	board.Version++
+	s.recomputeBoardItemFlags(r.Context(), board)
+	s.publishBoardEvent(r, boardID, "column.deleted", "")
 	writeJSON(w, http.StatusOK, map[string]any{"board": board})
 }
 
@@ -416,7 +525,7 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request) {
 	// "position" is reserved in MongoDB aggregation output; use a field named "position".
 	maxPos := float64(0)
 	var last []models.Group
-	cur, _ := s.db.Database.Collection("groups").Find(r.Context(), bson.M{"boardId": boardID}, options.Find().SetSort(bson.D{{Key: "position", Value: -1}}).SetLimit(1))
+	cur, _ := s.db.Database.Collection("groups").Find(r.Context(), bson.M{"boardId": boardID, "deletedAt": nil}, options.Find().SetSort(bson.D{{Key: "position", Value: -1}}).SetLimit(1))
 	if cur != nil {
 		_ = cur.All(r.Context(), &last)
 	}
@@ -438,6 +547,7 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = s.db.Database.Collection("boards").UpdateOne(r.Context(), bson.M{"_id": boardID}, bson.M{"$set": bson.M{"updatedAt": now}})
+	s.publishBoardEvent(r, boardID, "group.created", "")
 	writeJSON(w, http.StatusCreated, map[string]any{"group": g})
 }
 
@@ -478,7 +588,7 @@ func (s *Server) updateGroup(w http.ResponseWriter, r *http.Request) {
 		set["position"] = *req.Position
 	}
 	var existing models.Group
-	if err := s.db.Database.Collection("groups").FindOne(r.Context(), bson.M{"_id": groupID}).Decode(&existing); err != nil {
+	if err := s.db.Database.Collection("groups").FindOne(r.Context(), bson.M{"_id": groupID, "deletedAt": nil}).Decode(&existing); err != nil {
 		writeError(w, http.StatusNotFound, "group not found")
 		return
 	}
@@ -486,12 +596,13 @@ func (s *Server) updateGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var g models.Group
-	err := s.db.Database.Collection("groups").FindOneAndUpdate(r.Context(), bson.M{"_id": groupID}, bson.M{"$set": set}, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&g)
+	err := s.db.Database.Collection("groups").FindOneAndUpdate(r.Context(), bson.M{"_id": groupID, "deletedAt": nil}, bson.M{"$set": set}, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&g)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "group not found")
 		return
 	}
 	_, _ = s.db.Database.Collection("boards").UpdateOne(r.Context(), bson.M{"_id": g.BoardID}, bson.M{"$set": bson.M{"updatedAt": time.Now()}})
+	s.publishBoardEvent(r, g.BoardID, "group.updated", "")
 	writeJSON(w, http.StatusOK, map[string]any{"group": g})
 }
 
@@ -508,8 +619,10 @@ func (s *Server) deleteGroup(w http.ResponseWriter, r *http.Request) {
 	if _, _, ok := s.requireBoardAccess(w, r, g.BoardID, "write"); !ok {
 		return
 	}
+	now := time.Now()
+	_, _ = s.db.Database.Collection("groups").UpdateOne(r.Context(), bson.M{"_id": groupID}, bson.M{"$set": bson.M{"deletedAt": now, "updatedAt": now}})
 	itemIDs := []primitive.ObjectID{}
-	cur, _ := s.db.Database.Collection("items").Find(r.Context(), bson.M{"groupId": groupID}, options.Find().SetProjection(bson.M{"_id": 1}))
+	cur, _ := s.db.Database.Collection("items").Find(r.Context(), bson.M{"groupId": groupID, "deletedAt": nil}, options.Find().SetProjection(bson.M{"_id": 1}))
 	if cur != nil {
 		var docs []struct {
 			ID primitive.ObjectID `bson:"_id"`
@@ -519,17 +632,16 @@ func (s *Server) deleteGroup(w http.ResponseWriter, r *http.Request) {
 			itemIDs = append(itemIDs, d.ID)
 		}
 	}
-	_, _ = s.db.Database.Collection("groups").DeleteOne(r.Context(), bson.M{"_id": groupID})
 	if len(itemIDs) > 0 {
-		_, _ = s.db.Database.Collection("items").DeleteMany(r.Context(), bson.M{"_id": bson.M{"$in": itemIDs}})
-		_, _ = s.db.Database.Collection("comments").DeleteMany(r.Context(), bson.M{"itemId": bson.M{"$in": itemIDs}})
+		_, _ = s.db.Database.Collection("items").UpdateMany(r.Context(), bson.M{"_id": bson.M{"$in": itemIDs}}, bson.M{"$set": bson.M{"deletedAt": now, "updatedAt": now}})
 		removed := make(map[string]bool, len(itemIDs))
 		for _, id := range itemIDs {
 			removed[id.Hex()] = true
 		}
 		s.removeDependencyReferences(r.Context(), g.BoardID, removed)
 	}
-	_, _ = s.db.Database.Collection("boards").UpdateOne(r.Context(), bson.M{"_id": g.BoardID}, bson.M{"$set": bson.M{"updatedAt": time.Now()}})
+	_, _ = s.db.Database.Collection("boards").UpdateOne(r.Context(), bson.M{"_id": g.BoardID}, bson.M{"$set": bson.M{"updatedAt": now}})
+	s.publishBoardEvent(r, g.BoardID, "group.deleted", "")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -551,6 +663,6 @@ func (s *Server) boardActivity(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getBoardDoc(r *http.Request, boardID primitive.ObjectID) (*models.Board, error) {
 	var board models.Board
-	err := s.db.Database.Collection("boards").FindOne(r.Context(), bson.M{"_id": boardID}).Decode(&board)
+	err := s.db.Database.Collection("boards").FindOne(r.Context(), bson.M{"_id": boardID, "deletedAt": nil}).Decode(&board)
 	return &board, err
 }

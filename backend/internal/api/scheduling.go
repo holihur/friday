@@ -411,7 +411,7 @@ func (s *Server) removeDependencyReferences(ctx context.Context, boardID primiti
 		return
 	}
 	items := []models.Item{}
-	cur, err := s.db.Database.Collection("items").Find(ctx, bson.M{"boardId": boardID})
+	cur, err := s.db.Database.Collection("items").Find(ctx, bson.M{"boardId": boardID, "deletedAt": nil})
 	if err == nil {
 		_ = cur.All(ctx, &items)
 	}

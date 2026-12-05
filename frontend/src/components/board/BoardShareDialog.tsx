@@ -72,13 +72,14 @@ export function BoardShareDialog({
     setSavingUser(member.user.id)
     try {
       if (value === "default") {
-        await api.delete(`/boards/${board.id}/members/${member.user.id}`)
+        await api.delete(`/boards/${board.id}/members/${member.user.id}?version=${board.version}`)
       } else {
-        await api.patch(`/boards/${board.id}/members/${member.user.id}`, { role: value })
+        await api.patch(`/boards/${board.id}/members/${member.user.id}`, { role: value, version: board.version })
       }
       toast.success(t("Board access updated"))
       refresh()
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409) refresh()
       toast.error(err instanceof ApiError ? t(err.message) : t("Could not update board access"))
     } finally {
       setSavingUser(null)

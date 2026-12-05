@@ -2,6 +2,7 @@ import { useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Menu, Moon, Sun } from "lucide-react"
 import { SearchBar } from "@/components/layout/SearchBar"
+import { NotificationBell } from "@/components/layout/NotificationBell"
 import { Logo } from "@/components/Logo"
 import { applyTheme, readTheme, type Theme } from "@/lib/theme"
 
@@ -31,6 +32,7 @@ export function Topbar({ onOpenMenu }: { onOpenMenu: () => void }) {
       <SearchBar />
 
       <div className="ml-auto flex items-center gap-1">
+        <NotificationBell />
         <button
           onClick={toggleTheme}
           className="rounded-md p-2 text-muted-foreground transition hover:bg-accent hover:text-foreground"

@@ -1,12 +1,13 @@
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Link, useNavigate } from "react-router-dom"
-import { useQuery } from "@tanstack/react-query"
-import { ArrowRight, CalendarDays, CheckCircle2, CircleDot, ListTodo, Search, Sparkles } from "lucide-react"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { ArrowRight, CalendarDays, CheckCircle2, CircleDot, ListTodo, Pencil, Search, Sparkles } from "lucide-react"
 import { EmptyState } from "@/components/EmptyState"
 import { StatusChip } from "@/components/StatusChip"
 import { UserAvatar } from "@/components/UserAvatar"
 import { Button } from "@/components/ui/button"
+import { toast } from "sonner"
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
 import { api } from "@/lib/api"
@@ -23,9 +24,10 @@ export default function MyWorkPage() {
   const { t } = useTranslation()
   const [filter, setFilter] = useState<Filter>("all")
   const [query, setQuery] = useState("")
+  const [limit, setLimit] = useState(50)
   const { data, isLoading } = useQuery({
-    queryKey: ["my-items", workspace?.id],
-    queryFn: () => api.get<{ items: BoardItem[] }>(`/my-items?workspaceId=${workspace?.id}`),
+    queryKey: ["my-items", workspace?.id, limit],
+    queryFn: () => api.get<{ items: BoardItem[]; total: number }>(`/my-items?workspaceId=${workspace?.id}&limit=${limit}`),
     enabled: Boolean(workspace),
   })
   const { data: usersData } = useQuery({
@@ -34,8 +36,33 @@ export default function MyWorkPage() {
     enabled: Boolean(workspace),
     staleTime: 60_000,
   })
+  const queryClient = useQueryClient()
+  const renameItem = useMutation({
+    mutationFn: ({ id, name }: { id: string; name: string }) =>
+      api.patch<{ item: BoardItem }>(`/items/${id}`, { name }),
+    onMutate: async ({ id, name }) => {
+      const key = ["my-items", workspace?.id]
+      await queryClient.cancelQueries({ queryKey: key })
+      const previous = queryClient.getQueriesData<{ items: BoardItem[]; total?: number }>({ queryKey: key })
+      queryClient.setQueriesData<{ items: BoardItem[]; total?: number }>({ queryKey: key }, (old) =>
+        old ? { ...old, items: old.items.map((item) => (item.id === id ? { ...item, name } : item)) } : old,
+      )
+      return { previous }
+    },
+    onError: (err, _vars, context) => {
+      for (const [key, value] of context?.previous ?? []) {
+        queryClient.setQueryData(key, value)
+      }
+      toast.error(err instanceof Error ? err.message : t("Could not update item"))
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: ["my-items"] })
+      void queryClient.invalidateQueries({ queryKey: ["dashboard"] })
+    },
+  })
   const users = usersData?.users ?? []
   const items = data?.items ?? []
+  const total = data?.total ?? items.length
 
   const counts = useMemo(() => {
     let active = 0
@@ -164,61 +191,151 @@ export default function MyWorkPage() {
                   </Link>
                 </div>
                 <div className="overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
-                  {group.items.map((item) => {
-                    const status = itemStatus(item.boardColumns, item.values)
-                    const priority = itemPriority(item.boardColumns, item.values)
-                    const due = itemDue(item.boardColumns, item.values)
-                    const people = assignees(item.boardColumns, item.values, users)
-                    const tone = dueTone(due)
-                    const done = isItemDone(item.boardColumns, item.values)
-                    return (
-                      <button
-                        key={item.id}
-                        onClick={() => navigate(`/boards/${item.boardId}?item=${item.id}`)}
-                        className="flex w-full items-center gap-3 border-b border-border px-4 py-3 text-left transition last:border-0 hover:bg-accent/50"
-                      >
-                        <span
-                          className={cn(
-                            "flex h-4 w-4 shrink-0 items-center justify-center rounded-full border",
-                            done ? "border-success bg-success text-white" : "border-border",
-                          )}
-                        >
-                          {done && <CheckCircle2 className="h-3 w-3" />}
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <p className={cn("truncate text-[13px] font-semibold", done && "text-muted-foreground line-through")}>
-                            {item.name}
-                          </p>
-                          <div className="mt-0.5 flex items-center gap-2 text-[10px] text-muted-foreground">
-                            <span>{item.boardName}</span>
-                            {due && (
-                              <>
-                                <span>·</span>
-                                <span
-                                  className={cn(
-                                    "flex items-center gap-0.5",
-                                    tone === "danger" && "font-semibold text-destructive",
-                                    tone === "warning" && "font-semibold text-amber-600 dark:text-warning",
-                                  )}
-                                >
-                                  <CalendarDays className="h-3 w-3" /> {formatDateValue(due)}
-                                </span>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                        {priority && <StatusChip label={priority} compact className="hidden sm:inline-flex" />}
-                        <StatusChip label={status} compact className="w-24 justify-center" />
-                        {people[0] && <UserAvatar user={people[0]} size="xs" className="hidden sm:flex" />}
-                      </button>
-                    )
-                  })}
+                  {group.items.map((item) => (
+                    <MyWorkRow
+                      key={item.id}
+                      item={item}
+                      users={users}
+                      onOpen={() => navigate(`/boards/${item.boardId}?item=${item.id}`)}
+                      onRename={(name) => renameItem.mutate({ id: item.id, name })}
+                    />
+                  ))}
                 </div>
               </section>
             ))}
           </div>
         )}
+        {!isLoading && filtered.length > 0 && items.length < total && (
+          <div className="mt-5 flex items-center justify-center gap-3">
+            <span className="text-[11px] text-muted-foreground">
+              {t("Showing {{shown}} of {{total}}", { shown: items.length, total })}
+            </span>
+            <Button variant="outline" size="sm" onClick={() => setLimit((current) => Math.min(current + 50, 1000))}>
+              {t("Load more")}
+            </Button>
+          </div>
+        )}
       </div>
+    </div>
+  )
+}
+
+function MyWorkRow({
+  item,
+  users,
+  onOpen,
+  onRename,
+}: {
+  item: BoardItem
+  users: User[]
+  onOpen: () => void
+  onRename: (name: string) => void
+}) {
+  const { t } = useTranslation()
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState(item.name)
+
+  useEffect(() => {
+    if (!editing) setDraft(item.name)
+  }, [item.name, editing])
+
+  function startEditing() {
+    setDraft(item.name)
+    setEditing(true)
+  }
+
+  function commit() {
+    const next = draft.trim()
+    setEditing(false)
+    if (next && next !== item.name) onRename(next)
+    else setDraft(item.name)
+  }
+
+  const status = itemStatus(item.boardColumns, item.values)
+  const priority = itemPriority(item.boardColumns, item.values)
+  const due = itemDue(item.boardColumns, item.values)
+  const people = assignees(item.boardColumns, item.values, users)
+  const tone = dueTone(due)
+  const done = isItemDone(item.boardColumns, item.values)
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={onOpen}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault()
+          onOpen()
+        }
+      }}
+      className="group/row flex w-full cursor-pointer items-center gap-3 border-b border-border px-4 py-3 text-left transition last:border-0 hover:bg-accent/50 focus-visible:bg-accent/50 focus-visible:outline-none"
+    >
+      <span
+        className={cn(
+          "flex h-4 w-4 shrink-0 items-center justify-center rounded-full border",
+          done ? "border-success bg-success text-white" : "border-border",
+        )}
+      >
+        {done && <CheckCircle2 className="h-3 w-3" />}
+      </span>
+      <div className="min-w-0 flex-1">
+        {editing ? (
+          <input
+            autoFocus
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onFocus={(e) => e.currentTarget.select()}
+            onBlur={commit}
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") commit()
+              if (e.key === "Escape") {
+                setDraft(item.name)
+                setEditing(false)
+              }
+            }}
+            className="w-full rounded-sm border border-primary/50 bg-background px-1.5 py-0.5 text-[13px] font-semibold outline-none ring-2 ring-primary/10"
+          />
+        ) : (
+          <div className="flex items-center gap-1">
+            <p className={cn("truncate text-[13px] font-semibold", done && "text-muted-foreground line-through")}>
+              {item.name}
+            </p>
+            <button
+              onClick={(e) => {
+                e.stopPropagation()
+                startEditing()
+              }}
+              className="shrink-0 rounded-sm p-0.5 text-muted-foreground/50 opacity-0 transition hover:bg-accent hover:text-foreground group-hover/row:opacity-100 focus-visible:opacity-100"
+              title={t("Rename item")}
+            >
+              <Pencil className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+        <div className="mt-0.5 flex items-center gap-2 text-[10px] text-muted-foreground">
+          <span>{item.boardName}</span>
+          {due && (
+            <>
+              <span>·</span>
+              <span
+                className={cn(
+                  "flex items-center gap-0.5",
+                  tone === "danger" && "font-semibold text-destructive",
+                  tone === "warning" && "font-semibold text-amber-600 dark:text-warning",
+                )}
+              >
+                <CalendarDays className="h-3 w-3" /> {formatDateValue(due)}
+              </span>
+            </>
+          )}
+        </div>
+      </div>
+      {priority && <StatusChip label={priority} compact className="hidden sm:inline-flex" />}
+      <StatusChip label={status} compact className="w-24 justify-center" />
+      {people[0] && <UserAvatar user={people[0]} size="xs" className="hidden sm:flex" />}
     </div>
   )
 }

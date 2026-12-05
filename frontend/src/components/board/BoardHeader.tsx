@@ -4,12 +4,14 @@ import { useNavigate } from "react-router-dom"
 import {
   Activity as ActivityIcon,
   CalendarRange,
+  History,
   Columns3,
   Copy,
   Lock,
   MoreHorizontal,
   Pencil,
   Plus,
+  RotateCcw,
   Share2,
   Sparkles,
   Table2,
@@ -54,6 +56,8 @@ export function BoardHeader({
   onUpdateVisibility,
   onShare,
   onOpenAgent,
+  onOpenAgentAudit,
+  onOpenTrash,
 }: {
   board: Board
   groups: Group[]
@@ -68,6 +72,8 @@ export function BoardHeader({
   onUpdateVisibility: (visibility: "workspace" | "private") => void
   onShare: () => void
   onOpenAgent: () => void
+  onOpenAgentAudit: () => void
+  onOpenTrash: () => void
 }) {
   const { t } = useTranslation()
   const [editing, setEditing] = useState(false)
@@ -182,11 +188,19 @@ export function BoardHeader({
                 <DropdownMenuItem onSelect={() => void copyLink()}>
                   <Copy /> {t("Copy board link")}
                 </DropdownMenuItem>
+                {permissions.canEdit && (
+                  <DropdownMenuItem onSelect={onOpenTrash}>
+                    <RotateCcw /> {t("Recently deleted")}
+                  </DropdownMenuItem>
+                )}
                 {permissions.canAdmin && (
                   <>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem onSelect={onShare}>
                       <Share2 /> {t("Share and permissions")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={onOpenAgentAudit}>
+                      <History /> {t("AI audit")}
                     </DropdownMenuItem>
                     <DropdownMenuItem
                       onSelect={() =>
@@ -237,7 +251,7 @@ export function BoardHeader({
         open={confirmOpen}
         onOpenChange={setConfirmOpen}
         title={`${t("Delete")} “${board.name}”?`}
-        description={t("This permanently deletes the board, its groups, items and comments. This cannot be undone.")}
+        description={t("This moves the board and all of its content to the workspace trash. You can restore it later.")}
         confirmLabel={t("Delete board")}
         onConfirm={async () => {
           await onDelete()

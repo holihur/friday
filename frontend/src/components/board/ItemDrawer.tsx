@@ -303,7 +303,7 @@ export function ItemDrawer({
           open={confirmDelete}
           onOpenChange={setConfirmDelete}
           title={`${t("Delete")} “${item.name}”?`}
-          description={t("This deletes the item and all of its comments. This cannot be undone.")}
+          description={t("This moves the item to Recently deleted. You can restore it later.")}
           confirmLabel={t("Delete item")}
           onConfirm={handleDelete}
         />

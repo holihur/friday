@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"friday/backend/internal/models"
@@ -91,7 +95,7 @@ func (s *Server) myItems(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	boards, items, err := s.loadWorkspace(r.Context(), a.User.ID, wsFilter)
+	boards, err := s.accessibleBoards(r.Context(), a.User.ID, wsFilter)
 	if err != nil {
 		if errors.Is(err, errForbidden) {
 			writeError(w, http.StatusForbidden, "you are not a member of this workspace")
@@ -100,21 +104,65 @@ func (s *Server) myItems(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not load your work")
 		return
 	}
-	out := []BoardItem{}
-	userID := a.User.ID.Hex()
+	boardMap := make(map[primitive.ObjectID]*models.Board, len(boards))
+	boardIDs := make([]primitive.ObjectID, 0, len(boards))
+	for i := range boards {
+		boardMap[boards[i].ID] = &boards[i]
+		boardIDs = append(boardIDs, boards[i].ID)
+	}
+	if len(boardIDs) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []BoardItem{}, "total": 0, "limit": 50, "offset": 0})
+		return
+	}
+	limit := 50
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil {
+			limit = parsed
+		}
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	offset := 0
+	if raw := r.URL.Query().Get("offset"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			offset = parsed
+		}
+	}
+	filter := bson.M{
+		"boardId":   bson.M{"$in": boardIDs},
+		"deletedAt": nil,
+		"assignees": a.User.ID.Hex(),
+	}
+	total, err := s.db.Database.Collection("items").CountDocuments(r.Context(), filter)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not count your work")
+		return
+	}
+	cur, err := s.db.Database.Collection("items").Find(r.Context(), filter,
+		options.Find().SetSort(bson.D{{Key: "updatedAt", Value: -1}}).SetSkip(int64(offset)).SetLimit(int64(limit)),
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not load your work")
+		return
+	}
+	items := []models.Item{}
+	if err := cur.All(r.Context(), &items); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not load your work")
+		return
+	}
+	out := make([]BoardItem, 0, len(items))
 	for _, it := range items {
-		b := boards[it.BoardID]
+		b := boardMap[it.BoardID]
 		if b == nil {
 			continue
 		}
-		if itemAssignedTo(b, &it, userID) {
-			out = append(out, BoardItem{Item: it, BoardName: b.Name, BoardColor: b.Color, BoardIcon: b.Icon, BoardColumns: b.Columns})
-		}
+		out = append(out, BoardItem{Item: it, BoardName: b.Name, BoardColor: b.Color, BoardIcon: b.Icon, BoardColumns: b.Columns})
 	}
-	if len(out) > 60 {
-		out = out[:60]
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+	writeJSON(w, http.StatusOK, map[string]any{"items": out, "total": total, "limit": limit, "offset": offset})
 }
 
 func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
@@ -124,7 +172,7 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	boardsMap, items, err := s.loadWorkspace(r.Context(), a.User.ID, wsFilter)
+	boards, err := s.accessibleBoards(r.Context(), a.User.ID, wsFilter)
 	if err != nil {
 		if errors.Is(err, errForbidden) {
 			writeError(w, http.StatusForbidden, "you are not a member of this workspace")
@@ -133,75 +181,106 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not load dashboard")
 		return
 	}
-	boards := make([]models.Board, 0, len(boardsMap))
-	for _, b := range boardsMap {
-		boards = append(boards, *b)
-	}
 	// Sort most recently updated first.
-	for i := 1; i < len(boards); i++ {
-		for j := i; j > 0 && boards[j].UpdatedAt.After(boards[j-1].UpdatedAt); j-- {
-			boards[j], boards[j-1] = boards[j-1], boards[j]
-		}
+	sort.Slice(boards, func(i, j int) bool { return boards[i].UpdatedAt.After(boards[j].UpdatedAt) })
+	boardMap := make(map[primitive.ObjectID]*models.Board, len(boards))
+	boardIDs := make([]primitive.ObjectID, 0, len(boards))
+	for i := range boards {
+		boardMap[boards[i].ID] = &boards[i]
+		boardIDs = append(boardIDs, boards[i].ID)
 	}
 
-	byBoard := map[string][]models.Item{}
-	done, inProgress, mine := 0, 0, 0
-	userID := a.User.ID.Hex()
+	total, done, inProgress, mine := int64(0), int64(0), int64(0), int64(0)
 	myBoardItems := []BoardItem{}
-	for _, it := range items {
-		b := boardsMap[it.BoardID]
-		if b == nil {
-			continue
-		}
-		byBoard[it.BoardID.Hex()] = append(byBoard[it.BoardID.Hex()], it)
-		if itemIsDone(b, &it) {
-			done++
-		}
-		if itemInProgress(b, &it) {
-			inProgress++
-		}
-		if itemAssignedTo(b, &it, userID) {
-			mine++
-			myBoardItems = append(myBoardItems, BoardItem{Item: it, BoardName: b.Name, BoardColor: b.Color, BoardIcon: b.Icon, BoardColumns: b.Columns})
-		}
-	}
-
-	summaries := make([]models.BoardSummary, 0, len(boards))
-	for _, b := range boards {
-		bitems := byBoard[b.ID.Hex()]
-		bDone := 0
-		for i := range bitems {
-			if itemIsDone(&b, &bitems[i]) {
-				bDone++
+	summaries := []models.BoardSummary{}
+	activity := []BoardActivityItem{}
+	if len(boardIDs) > 0 {
+		scope := bson.M{"boardId": bson.M{"$in": boardIDs}, "deletedAt": nil}
+		items := s.db.Database.Collection("items")
+		total, _ = items.CountDocuments(r.Context(), scope)
+		done, _ = items.CountDocuments(r.Context(), bson.M{
+			"boardId":   bson.M{"$in": boardIDs},
+			"deletedAt": nil,
+			"done":      true,
+		})
+		inProgress, _ = items.CountDocuments(r.Context(), bson.M{
+			"boardId":    bson.M{"$in": boardIDs},
+			"deletedAt":  nil,
+			"inProgress": true,
+		})
+		userID := a.User.ID.Hex()
+		mine, _ = items.CountDocuments(r.Context(), bson.M{
+			"boardId":   bson.M{"$in": boardIDs},
+			"deletedAt": nil,
+			"assignees": userID,
+		})
+		cursor, err := items.Find(r.Context(), bson.M{
+			"boardId":   bson.M{"$in": boardIDs},
+			"deletedAt": nil,
+			"assignees": userID,
+		}, options.Find().SetSort(bson.D{{Key: "updatedAt", Value: -1}}).SetLimit(5))
+		if err == nil {
+			recent := []models.Item{}
+			_ = cursor.All(r.Context(), &recent)
+			for _, it := range recent {
+				b := boardMap[it.BoardID]
+				if b == nil {
+					continue
+				}
+				myBoardItems = append(myBoardItems, BoardItem{Item: it, BoardName: b.Name, BoardColor: b.Color, BoardIcon: b.Icon, BoardColumns: b.Columns})
 			}
 		}
-		summaries = append(summaries, models.BoardSummary{Board: b, ItemCount: len(bitems), DoneCount: bDone})
+
+		cur, err := items.Aggregate(r.Context(), mongo.Pipeline{
+			{{Key: "$match", Value: bson.M{"boardId": bson.M{"$in": boardIDs}, "deletedAt": nil}}},
+			{{Key: "$group", Value: bson.M{
+				"_id":   "$boardId",
+				"total": bson.M{"$sum": 1},
+				"done":  bson.M{"$sum": bson.M{"$cond": []any{"$done", 1, 0}}},
+			}}},
+		})
+		if err == nil {
+			type boardCount struct {
+				ID    primitive.ObjectID `bson:"_id"`
+				Total int                `bson:"total"`
+				Done  int                `bson:"done"`
+			}
+			counts := []boardCount{}
+			_ = cur.All(r.Context(), &counts)
+			byID := make(map[primitive.ObjectID]boardCount, len(counts))
+			for _, count := range counts {
+				byID[count.ID] = count
+			}
+			for i := range boards {
+				count := byID[boards[i].ID]
+				summaries = append(summaries, models.BoardSummary{Board: boards[i], ItemCount: count.Total, DoneCount: count.Done})
+			}
+		}
+
+		cur, err = s.db.Database.Collection("activities").Find(r.Context(),
+			bson.M{"boardId": bson.M{"$in": boardIDs}},
+			options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}}).SetLimit(10),
+		)
+		if err == nil {
+			acts := []models.Activity{}
+			_ = cur.All(r.Context(), &acts)
+			for _, act := range acts {
+				b := boardMap[act.BoardID]
+				if b == nil {
+					continue
+				}
+				activity = append(activity, BoardActivityItem{Activity: act, BoardName: b.Name, BoardColor: b.Color})
+			}
+		}
 	}
 	if len(summaries) > 6 {
 		summaries = summaries[:6]
 	}
-	if len(myBoardItems) > 5 {
-		myBoardItems = myBoardItems[:5]
-	}
-
-	activity := []BoardActivityItem{}
-	cur, err := s.db.Database.Collection("activities").Find(r.Context(), bson.M{}, options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}}).SetLimit(10))
-	if err == nil {
-		var acts []models.Activity
-		_ = cur.All(r.Context(), &acts)
-		for _, act := range acts {
-			b := boardsMap[act.BoardID]
-			if b == nil {
-				continue
-			}
-			activity = append(activity, BoardActivityItem{Activity: act, BoardName: b.Name, BoardColor: b.Color})
-		}
-	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"stats": map[string]int{
-			"boards":     len(boards),
-			"items":      len(items),
+		"stats": map[string]int64{
+			"boards":     int64(len(boards)),
+			"items":      total,
 			"myItems":    mine,
 			"inProgress": inProgress,
 			"done":       done,
@@ -227,7 +306,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	boardsMap, items, err := s.loadWorkspace(r.Context(), a.User.ID, wsFilter)
+	boards, err := s.accessibleBoards(r.Context(), a.User.ID, wsFilter)
 	if err != nil {
 		if errors.Is(err, errForbidden) {
 			writeError(w, http.StatusForbidden, "you are not a member of this workspace")
@@ -236,13 +315,33 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "search failed")
 		return
 	}
-	needle := strings.ToLower(q)
+	boardMap := make(map[primitive.ObjectID]*models.Board, len(boards))
+	boardIDs := make([]primitive.ObjectID, 0, len(boards))
+	for i := range boards {
+		boardMap[boards[i].ID] = &boards[i]
+		boardIDs = append(boardIDs, boards[i].ID)
+	}
 	results := []map[string]any{}
+	if len(boardIDs) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"results": results})
+		return
+	}
+	filter := bson.M{
+		"boardId":   bson.M{"$in": boardIDs},
+		"deletedAt": nil,
+		"name":      bson.M{"$regex": regexp.QuoteMeta(q), "$options": "i"},
+	}
+	cur, err := s.db.Database.Collection("items").Find(r.Context(), filter,
+		options.Find().SetSort(bson.D{{Key: "updatedAt", Value: -1}}).SetLimit(25),
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "search failed")
+		return
+	}
+	items := []models.Item{}
+	_ = cur.All(r.Context(), &items)
 	for _, it := range items {
-		if !strings.Contains(strings.ToLower(it.Name), needle) {
-			continue
-		}
-		b := boardsMap[it.BoardID]
+		b := boardMap[it.BoardID]
 		if b == nil {
 			continue
 		}
@@ -255,9 +354,6 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 			"boardIcon":  b.Icon,
 			"updatedAt":  it.UpdatedAt,
 		})
-		if len(results) >= 25 {
-			break
-		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
@@ -279,7 +375,7 @@ func (s *Server) loadWorkspace(ctx context.Context, userID primitive.ObjectID, w
 		return boardMap, []models.Item{}, nil
 	}
 	items := []models.Item{}
-	cur, err := s.db.Database.Collection("items").Find(ctx, bson.M{"boardId": bson.M{"$in": boardIDs}}, options.Find().SetSort(bson.D{{Key: "updatedAt", Value: -1}}))
+	cur, err := s.db.Database.Collection("items").Find(ctx, bson.M{"boardId": bson.M{"$in": boardIDs}, "deletedAt": nil}, options.Find().SetSort(bson.D{{Key: "updatedAt", Value: -1}}))
 	if err != nil {
 		return nil, nil, err
 	}

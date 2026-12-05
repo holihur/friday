@@ -8,6 +8,7 @@ import {
   Crown,
   Loader2,
   Mail,
+  RotateCcw,
   Shield,
   ShieldCheck,
   Trash2,
@@ -27,7 +28,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { api, ApiError } from "@/lib/api"
 import { useWorkspace } from "@/lib/workspace"
 import { cn, formatDateValue, timeAgo } from "@/lib/utils"
-import type { Invitation, WorkspaceMember } from "@/lib/types"
+import type { Board, Invitation, WorkspaceMember } from "@/lib/types"
 
 const roleLabel: Record<string, string> = {
   owner: "owner",
@@ -184,6 +185,57 @@ function InviteDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (op
         )}
       </DialogContent>
     </Dialog>
+  )
+}
+
+
+function TrashBoardsCard() {
+  const { workspace } = useWorkspace()
+  const { t } = useTranslation()
+  const queryClient = useQueryClient()
+  const { data } = useQuery({
+    queryKey: ["workspace-trash", workspace?.id],
+    queryFn: () => api.get<{ boards: Board[] }>(`/workspaces/${workspace?.id}/trash`),
+    enabled: Boolean(workspace) && workspace?.role !== "guest",
+  })
+  const boards = data?.boards ?? []
+  if (!workspace || boards.length === 0) return null
+
+  async function restore(boardId: string) {
+    try {
+      await api.post(`/workspaces/${workspace!.id}/trash/restore`, { boardIds: [boardId] })
+      toast.success(t("Board restored"))
+      void queryClient.invalidateQueries({ queryKey: ["workspace-trash", workspace!.id] })
+      void queryClient.invalidateQueries({ queryKey: ["boards"] })
+      void queryClient.invalidateQueries({ queryKey: ["dashboard"] })
+    } catch (err) {
+      toast.error(err instanceof ApiError ? t(err.message) : t("Could not restore board"))
+    }
+  }
+
+  return (
+    <section className="mt-5 overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
+      <div className="border-b border-border px-5 py-4">
+        <h2 className="flex items-center gap-1.5 text-sm font-bold">
+          <RotateCcw className="h-4 w-4 text-muted-foreground" /> {t("Deleted boards")}
+        </h2>
+        <p className="mt-0.5 text-xs text-muted-foreground">{t("Restore a board and all of its content.")}</p>
+      </div>
+      {boards.map((board) => (
+        <div key={board.id} className="flex items-center gap-3 border-b border-border px-5 py-3 last:border-0">
+          <span className="flex h-8 w-8 items-center justify-center rounded-lg" style={{ backgroundColor: `${board.color}20` }}>
+            {board.icon}
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-sm font-semibold">{board.name}</p>
+            <p className="text-[10px] text-muted-foreground">{board.deletedAt ? timeAgo(board.deletedAt) : ""}</p>
+          </div>
+          <Button variant="outline" size="sm" onClick={() => void restore(board.id)}>
+            <RotateCcw className="h-3 w-3" /> {t("Restore")}
+          </Button>
+        </div>
+      ))}
+    </section>
   )
 }
 
@@ -430,6 +482,8 @@ export default function WorkspacePage() {
           )}
         </section>
       )}
+
+      <TrashBoardsCard />
 
       {!canManage && (
         <div className="mt-5 flex items-start gap-3 rounded-2xl border border-border bg-card p-5 shadow-sm">

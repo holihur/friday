@@ -1,20 +1,20 @@
-import type { ReactNode } from "react"
+import { lazy, Suspense, type ReactNode } from "react"
 import { Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom"
 import { AppShell } from "@/components/layout/AppShell"
 import { useAuth } from "@/lib/auth"
 import { WorkspaceProvider } from "@/lib/workspace"
 import { Loader2 } from "lucide-react"
-import LoginPage from "@/pages/LoginPage"
-import RegisterPage from "@/pages/RegisterPage"
-import ForgotPasswordPage from "@/pages/ForgotPasswordPage"
-import ResetPasswordPage from "@/pages/ResetPasswordPage"
-import DashboardPage from "@/pages/DashboardPage"
-import BoardPage from "@/pages/BoardPage"
-import MyWorkPage from "@/pages/MyWorkPage"
-import SettingsPage from "@/pages/SettingsPage"
-import NotFoundPage from "@/pages/NotFoundPage"
-import WorkspacePage from "@/pages/WorkspacePage"
-import InvitePage from "@/pages/InvitePage"
+const LoginPage = lazy(() => import("@/pages/LoginPage"))
+const RegisterPage = lazy(() => import("@/pages/RegisterPage"))
+const ForgotPasswordPage = lazy(() => import("@/pages/ForgotPasswordPage"))
+const ResetPasswordPage = lazy(() => import("@/pages/ResetPasswordPage"))
+const DashboardPage = lazy(() => import("@/pages/DashboardPage"))
+const BoardPage = lazy(() => import("@/pages/BoardPage"))
+const MyWorkPage = lazy(() => import("@/pages/MyWorkPage"))
+const SettingsPage = lazy(() => import("@/pages/SettingsPage"))
+const NotFoundPage = lazy(() => import("@/pages/NotFoundPage"))
+const WorkspacePage = lazy(() => import("@/pages/WorkspacePage"))
+const InvitePage = lazy(() => import("@/pages/InvitePage"))
 
 function FullScreenLoader() {
   return (
@@ -54,6 +54,7 @@ function GuestOnly({ children }: { children: ReactNode }) {
 
 export default function App() {
   return (
+    <Suspense fallback={<FullScreenLoader />}>
     <Routes>
       <Route
         path="/login"
@@ -83,5 +84,6 @@ export default function App() {
       </Route>
       <Route path="*" element={<NotFoundPage />} />
     </Routes>
+    </Suspense>
   )
 }

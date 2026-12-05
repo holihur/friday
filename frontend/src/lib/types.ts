@@ -7,6 +7,11 @@ export interface User {
   avatarColor: string
   totpEnabled: boolean
   oidcConnected: boolean
+  notificationPrefs?: {
+    assignments: boolean
+    mentions: boolean
+    due: boolean
+  }
   lastLoginAt?: string
   createdAt: string
   updatedAt: string
@@ -42,8 +47,11 @@ export interface Board {
   ownerId: string
   members: BoardMember[]
   columns: Column[]
+  deletedColumns?: Column[]
+  version: number
   createdAt: string
   updatedAt: string
+  deletedAt?: string
 }
 
 export interface BoardPermissions {
@@ -112,6 +120,7 @@ export interface Group {
   collapsed: boolean
   createdAt: string
   updatedAt: string
+  deletedAt?: string
 }
 
 export type DependencyMode = "all" | "any"
@@ -134,10 +143,12 @@ export interface Item {
   name: string
   position: number
   values: Record<string, unknown>
+  assignees?: string[]
   schedule?: ItemSchedule
   createdBy: string
   createdAt: string
   updatedAt: string
+  deletedAt?: string
   completedAt?: string
 }
 
@@ -165,10 +176,33 @@ export interface Activity {
   createdAt: string
 }
 
+export interface Notification {
+  id: string
+  userId: string
+  workspaceId?: string
+  boardId?: string
+  itemId?: string
+  type: "assigned" | "mentioned" | "comment" | string
+  actorId?: string
+  actorName?: string
+  actorColor?: string
+  boardName?: string
+  itemName?: string
+  body?: string
+  read: boolean
+  createdAt: string
+}
+
+export interface NotificationsPayload {
+  notifications: Notification[]
+  unreadCount: number
+}
+
 export interface BoardPayload {
   board: Board
   groups: Group[]
   items: Item[]
+  groupCounts?: Record<string, number>
   activity: Activity[]
   permissions?: BoardPermissions
 }
@@ -279,7 +313,65 @@ export interface AgentProposal {
   payload: AgentProposalPayload
 }
 
+export interface AgentToolCallRecord {
+  id: string
+  name: string
+  arguments: string
+}
+
+export interface AgentConversation {
+  id: string
+  workspaceId: string
+  boardId?: string
+  userId: string
+  userName: string
+  userEmail: string
+  title: string
+  provider: string
+  model: string
+  systemPrompt?: string
+  lastError?: string
+  messageCount: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface AgentMessageRecord {
+  id: string
+  conversationId: string
+  workspaceId: string
+  boardId?: string
+  userId: string
+  role: "user" | "assistant" | "tool" | "error" | string
+  content?: string
+  toolCalls?: AgentToolCallRecord[]
+  toolCallId?: string
+  name?: string
+  actionIds?: string[]
+  promptTokens?: number
+  completionTokens?: number
+  createdAt: string
+}
+
+export interface AgentActionRecord {
+  id: string
+  type: string
+  summary: string
+  payload: AgentProposalPayload
+  status: string
+  error?: string
+  createdAt: string
+  executedAt?: string
+}
+
+export interface AgentAuditPayload {
+  conversation: AgentConversation
+  messages: AgentMessageRecord[]
+  actions: AgentActionRecord[]
+}
+
 export interface AgentChatResponse {
   message: string
   proposals: AgentProposal[]
+  conversationId?: string
 }

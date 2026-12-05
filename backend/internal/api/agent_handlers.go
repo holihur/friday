@@ -25,10 +25,11 @@ type agentHistoryMessage struct {
 }
 
 type agentChatRequest struct {
-	WorkspaceID string                `json:"workspaceId"`
-	BoardID     string                `json:"boardId"`
-	Message     string                `json:"message"`
-	History     []agentHistoryMessage `json:"history"`
+	WorkspaceID    string                `json:"workspaceId"`
+	BoardID        string                `json:"boardId"`
+	ConversationID string                `json:"conversationId"`
+	Message        string                `json:"message"`
+	History        []agentHistoryMessage `json:"history"`
 }
 
 func (s *Server) agentActions() *mongo.Collection { return s.db.Database.Collection("agent_actions") }
@@ -106,20 +107,50 @@ func (s *Server) agentChat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	history := []ai.Message{}
-	start := 0
-	if len(req.History) > 12 {
-		start = len(req.History) - 12
+	var conversation *models.AgentConversation
+	resumedConversation := false
+	if req.ConversationID != "" {
+		conversationID, err := primitive.ObjectIDFromHex(req.ConversationID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid conversationId")
+			return
+		}
+		loaded := &models.AgentConversation{}
+		if err := s.agentConversations().FindOne(r.Context(), bson.M{"_id": conversationID}).Decode(loaded); err != nil {
+			writeError(w, http.StatusNotFound, "conversation not found")
+			return
+		}
+		conversation = loaded
+		if conversation.UserID != a.User.ID || conversation.WorkspaceID != workspaceID || conversation.BoardID != currentBoardID {
+			writeError(w, http.StatusForbidden, "you do not have access to this conversation")
+			return
+		}
+		resumedConversation = true
+	} else {
+		conversation, err = s.createAgentConversation(r.Context(), a.User, workspaceID, currentBoardID, "", req.Message)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not start agent conversation")
+			return
+		}
 	}
-	for _, h := range req.History[start:] {
-		if h.Role != "user" && h.Role != "assistant" {
-			continue
+	history := []ai.Message{}
+	if resumedConversation {
+		history = s.loadAgentHistory(r.Context(), conversation.ID, 10)
+	} else {
+		start := 0
+		if len(req.History) > 12 {
+			start = len(req.History) - 12
 		}
-		content := strings.TrimSpace(h.Content)
-		if content == "" || len([]rune(content)) > 4000 {
-			continue
+		for _, h := range req.History[start:] {
+			if h.Role != "user" && h.Role != "assistant" {
+				continue
+			}
+			content := strings.TrimSpace(h.Content)
+			if content == "" || len([]rune(content)) > 4000 {
+				continue
+			}
+			history = append(history, ai.Message{Role: h.Role, Content: content})
 		}
-		history = append(history, ai.Message{Role: h.Role, Content: content})
 	}
 	system := fmt.Sprintf(`You are Friday AI, an assistant inside a project management application.
 Use the provided tools to read data before answering. Never invent board/item/user ids.
@@ -135,6 +166,16 @@ Current board: %s.
 		}
 		return fmt.Sprintf("%s (%s)", currentBoard.Name, currentBoard.ID.Hex())
 	}())
+	s.updateAgentConversation(r.Context(), conversation, bson.M{
+		"systemPrompt": truncateRunes(system, 8000),
+		"model":        provider.Model,
+	})
+	if !resumedConversation {
+		for _, previous := range history {
+			s.appendAgentMessage(r.Context(), conversation, agentMessageInput{Role: previous.Role, Content: previous.Content})
+		}
+	}
+	s.appendAgentMessage(r.Context(), conversation, agentMessageInput{Role: "user", Content: req.Message})
 	messages := []ai.Message{{Role: "system", Content: system}}
 	messages = append(messages, history...)
 	messages = append(messages, ai.Message{Role: "user", Content: req.Message})
@@ -144,14 +185,22 @@ Current board: %s.
 	for round := 0; round < 5; round++ {
 		res, err := ai.Chat(r.Context(), provider, messages, tools, 1400)
 		if err != nil {
+			s.updateAgentConversation(r.Context(), conversation, bson.M{"lastError": err.Error()})
+			s.appendAgentMessage(r.Context(), conversation, agentMessageInput{Role: "error", Content: err.Error()})
 			writeError(w, http.StatusBadGateway, err.Error())
 			return
 		}
 		messages = append(messages, res.Message)
+		assistantActionIDs := []primitive.ObjectID{}
 		if res.Message.Content != "" {
 			final = res.Message.Content
 		}
 		if len(res.Message.ToolCalls) == 0 {
+			s.appendAgentMessage(r.Context(), conversation, agentMessageInput{
+				Role:    "assistant",
+				Content: res.Message.Content,
+				Usage:   res.Usage,
+			})
 			break
 		}
 		toolMessages := []ai.Message{}
@@ -173,18 +222,38 @@ Current board: %s.
 					continue
 				}
 				proposals = append(proposals, proposalView(action))
+				assistantActionIDs = append(assistantActionIDs, action.ID)
 				stoppedForApproval = true
 			default:
 				data, _ := json.Marshal(map[string]any{"error": "unknown tool"})
 				toolMessages = append(toolMessages, ai.Message{Role: "tool", ToolCallID: call.ID, Name: call.Function.Name, Content: string(data)})
 			}
 		}
+		auditCalls := make([]models.AgentToolCall, 0, len(res.Message.ToolCalls))
+		for _, call := range res.Message.ToolCalls {
+			auditCalls = append(auditCalls, models.AgentToolCall{ID: call.ID, Name: call.Function.Name, Arguments: call.Function.Arguments})
+		}
+		s.appendAgentMessage(r.Context(), conversation, agentMessageInput{
+			Role:      "assistant",
+			Content:   res.Message.Content,
+			ToolCalls: auditCalls,
+			ActionIDs: assistantActionIDs,
+			Usage:     res.Usage,
+		})
+		for _, toolMessage := range toolMessages {
+			s.appendAgentMessage(r.Context(), conversation, agentMessageInput{
+				Role:       "tool",
+				Content:    truncateRunes(toolMessage.Content, agentToolContentLimit),
+				ToolCallID: toolMessage.ToolCallID,
+				Name:       toolMessage.Name,
+			})
+		}
 		if stoppedForApproval {
 			break
 		}
 		messages = append(messages, toolMessages...)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"message": final, "proposals": proposals})
+	writeJSON(w, http.StatusOK, map[string]any{"message": final, "proposals": proposals, "conversationId": conversation.ID.Hex()})
 }
 
 func (s *Server) approveAgentAction(w http.ResponseWriter, r *http.Request) {
@@ -254,12 +323,12 @@ func (s *Server) executeAgentAction(ctx context.Context, user *models.User, acti
 	switch action.Type {
 	case "create_item":
 		var group models.Group
-		if err := s.db.Database.Collection("groups").FindOne(ctx, bson.M{"_id": action.Payload.GroupID, "boardId": board.ID}).Decode(&group); err != nil {
+		if err := s.db.Database.Collection("groups").FindOne(ctx, bson.M{"_id": action.Payload.GroupID, "boardId": board.ID, "deletedAt": nil}).Decode(&group); err != nil {
 			return nil, fmt.Errorf("group no longer exists")
 		}
 		maxPos := float64(0)
 		var last []models.Item
-		cur, _ := s.db.Database.Collection("items").Find(ctx, bson.M{"groupId": group.ID}, options.Find().SetSort(bson.D{{Key: "position", Value: -1}}).SetLimit(1))
+		cur, _ := s.db.Database.Collection("items").Find(ctx, bson.M{"groupId": group.ID, "deletedAt": nil}, options.Find().SetSort(bson.D{{Key: "position", Value: -1}}).SetLimit(1))
 		if cur != nil {
 			_ = cur.All(ctx, &last)
 		}
@@ -269,8 +338,10 @@ func (s *Server) executeAgentAction(ctx context.Context, user *models.User, acti
 		now := time.Now()
 		item := models.Item{
 			ID: primitive.NewObjectID(), BoardID: board.ID, GroupID: group.ID, Name: action.Payload.ItemName,
-			Position: maxPos + 1024, Values: action.Payload.Values, CreatedBy: user.ID, CreatedAt: now, UpdatedAt: now,
+			Position: maxPos + 1024, Values: action.Payload.Values, Assignees: boardAssigneeIDs(&board, action.Payload.Values), CreatedBy: user.ID, CreatedAt: now, UpdatedAt: now,
 		}
+		item.Done = itemIsDone(&board, &item)
+		item.InProgress = itemInProgress(&board, &item)
 		if item.Values == nil {
 			item.Values = map[string]any{}
 		}
@@ -282,7 +353,7 @@ func (s *Server) executeAgentAction(ctx context.Context, user *models.User, acti
 		return &item, nil
 	case "update_item":
 		var item models.Item
-		if err := s.db.Database.Collection("items").FindOne(ctx, bson.M{"_id": action.Payload.ItemID, "boardId": board.ID}).Decode(&item); err != nil {
+		if err := s.db.Database.Collection("items").FindOne(ctx, bson.M{"_id": action.Payload.ItemID, "boardId": board.ID, "deletedAt": nil}).Decode(&item); err != nil {
 			return nil, fmt.Errorf("item no longer exists")
 		}
 		if item.Values == nil {
@@ -299,11 +370,14 @@ func (s *Server) executeAgentAction(ctx context.Context, user *models.User, acti
 		}
 		if action.Payload.GroupID != primitive.NilObjectID {
 			var group models.Group
-			if err := s.db.Database.Collection("groups").FindOne(ctx, bson.M{"_id": action.Payload.GroupID, "boardId": board.ID}).Decode(&group); err != nil {
+			if err := s.db.Database.Collection("groups").FindOne(ctx, bson.M{"_id": action.Payload.GroupID, "boardId": board.ID, "deletedAt": nil}).Decode(&group); err != nil {
 				return nil, fmt.Errorf("target group no longer exists")
 			}
 			item.GroupID = group.ID
 		}
+		item.Assignees = boardAssigneeIDs(&board, item.Values)
+		item.Done = itemIsDone(&board, &item)
+		item.InProgress = itemInProgress(&board, &item)
 		item.UpdatedAt = time.Now()
 		if _, err := s.db.Database.Collection("items").ReplaceOne(ctx, bson.M{"_id": item.ID}, item); err != nil {
 			return nil, err

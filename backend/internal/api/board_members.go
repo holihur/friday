@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -100,9 +101,13 @@ func (s *Server) listBoardMembers(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, payload)
 }
 
-func (s *Server) setBoardMemberRole(w http.ResponseWriter, r *http.Request, boardID, targetID primitive.ObjectID, role string) {
+func (s *Server) setBoardMemberRole(w http.ResponseWriter, r *http.Request, boardID, targetID primitive.ObjectID, role string, version *int) {
 	board, _, ok := s.requireBoardAccess(w, r, boardID, "admin")
 	if !ok {
+		return
+	}
+	if version != nil && *version != board.Version {
+		writeError(w, http.StatusConflict, "board was changed by someone else, reload and try again")
 		return
 	}
 	if targetID == board.OwnerID {
@@ -136,11 +141,20 @@ func (s *Server) setBoardMemberRole(w http.ResponseWriter, r *http.Request, boar
 	if role != "" && role != "none" {
 		members = append(members, models.BoardMember{UserID: targetID, Role: role})
 	}
-	if _, err := s.db.Database.Collection("boards").UpdateOne(r.Context(), bson.M{"_id": board.ID}, bson.M{"$set": bson.M{"members": members, "updatedAt": time.Now()}}); err != nil {
+	res, err := s.db.Database.Collection("boards").UpdateOne(r.Context(),
+		bson.M{"_id": board.ID, "version": board.Version},
+		bson.M{"$set": bson.M{"members": members, "updatedAt": time.Now()}, "$inc": bson.M{"version": 1}},
+	)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not update board member")
 		return
 	}
+	if res.MatchedCount == 0 {
+		writeError(w, http.StatusConflict, "board was changed by someone else, reload and try again")
+		return
+	}
 	board.Members = members
+	board.Version++
 	payload, err := s.boardMembersPayload(r, board)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not load board members")
@@ -159,12 +173,13 @@ func (s *Server) updateBoardMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Role string `json:"role"`
+		Role    string `json:"role"`
+		Version *int   `json:"version"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	s.setBoardMemberRole(w, r, boardID, targetID, req.Role)
+	s.setBoardMemberRole(w, r, boardID, targetID, req.Role, req.Version)
 }
 
 func (s *Server) deleteBoardMember(w http.ResponseWriter, r *http.Request) {
@@ -176,5 +191,11 @@ func (s *Server) deleteBoardMember(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.setBoardMemberRole(w, r, boardID, targetID, "none")
+	var version *int
+	if raw := r.URL.Query().Get("version"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil {
+			version = &parsed
+		}
+	}
+	s.setBoardMemberRole(w, r, boardID, targetID, "none", version)
 }

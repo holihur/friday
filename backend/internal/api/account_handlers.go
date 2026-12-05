@@ -11,14 +11,16 @@ import (
 	"go.mongodb.org/mongo-driver/bson/primitive"
 
 	"friday/backend/internal/auth"
+	"friday/backend/internal/models"
 )
 
 var hexColorRe = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
 
 func (s *Server) updateProfile(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name        *string `json:"name"`
-		AvatarColor *string `json:"avatarColor"`
+		Name              *string                   `json:"name"`
+		AvatarColor       *string                   `json:"avatarColor"`
+		NotificationPrefs *models.NotificationPrefs `json:"notificationPrefs"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -39,6 +41,9 @@ func (s *Server) updateProfile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		set["avatarColor"] = *req.AvatarColor
+	}
+	if req.NotificationPrefs != nil {
+		set["notificationPrefs"] = *req.NotificationPrefs
 	}
 	if _, err := s.auth.Users().UpdateOne(r.Context(), bson.M{"_id": a.User.ID}, bson.M{"$set": set}); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not update profile")
